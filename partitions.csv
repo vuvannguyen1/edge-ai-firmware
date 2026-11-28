@@ -1,0 +1,5 @@
+# Name,   Type, SubType, Offset,   Size
+# App 4 MB: 2 model (det 319 KB + intent 218 KB) + WiFi/httpd/camera vuot 1,5 MB cua SINGLE_APP_LARGE
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  4M,

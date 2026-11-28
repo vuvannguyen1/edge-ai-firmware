@@ -1,0 +1,70 @@
+menu "ESP32-S3 Infer"
+
+config WIFI_SSID
+    string "WiFi SSID (trong = phat AP)"
+    default ""
+
+config WIFI_PASSWORD
+    string "WiFi password"
+    default ""
+
+config WIFI_MAX_RETRY
+    int "So lan thu ket noi truoc khi chuyen sang AP"
+    default 5
+
+config AP_SSID
+    string "SSID cua AP du phong"
+    default "ESP32S3-INFER"
+
+config AP_PASSWORD
+    string "Mat khau AP du phong (>= 8 ky tu, trong = mo)"
+    default "12345678"
+
+config CAM_XCLK_MHZ
+    int "OV7670 XCLK (MHz)"
+    range 5 20
+    default 10
+    help
+        10 MHz on dinh hon voi day jump. Co the tang len 20 neu day ngan.
+
+config CAM_CLKRC
+    int "OV7670 CLKRC prescaler (FPS cam bien = max / (gia tri + 1))"
+    range 0 31
+    default 1
+
+config INFER_CORE
+    int "Core chay task suy luan (detection + intent)"
+    range 0 1
+    default 1
+    help
+        Core 1: tach khoi WiFi/lwIP/httpd (core 0). cam_task cua esp32-camera cung o core 1
+        (CONFIG_CAMERA_CORE1) nhung uu tien cao hon nen DMA frame khong bi tre.
+
+config INFER_PRIO
+    int "Muc uu tien task suy luan"
+    range 1 20
+    default 5
+    help
+        Phai thap hon cam_task (configMAX_PRIORITIES - 2 = 23) de camera khong mat frame.
+
+config MODEL_COPY_TO_PSRAM
+    bool "Chep 2 model tu flash sang PSRAM luc khoi dong"
+    default y
+    help
+        Flash QIO 80 MHz ~40 MB/s, PSRAM octal 80 MHz ~160 MB/s: cache miss khi doc trong so re hon.
+
+config INFER_DUAL_CORE
+    bool "esp-nn chia kernel conv cho ca 2 core"
+    default y
+    depends on NN_OPTIMIZED && !FREERTOS_UNICORE
+    help
+        Goi esp_nn_dual_core_enable() trong task infer: worker esp-nn o core con lai (uu tien 23,
+        ngang WiFi) nhan nua so hang output cua conv. Ket qua giong het 1 core. Do tren board 26/11:
+        Invoke 1699 -> 1467 ms (-14%). Core 0 bi chiem trong luc Invoke(); stream MJPEG da tam dung.
+
+config CAM_JPEG_QUALITY
+    int "JPEG quality stream (5..63, so nho = chat luong cao)"
+    range 5 63
+    default 12
+
+endmenu
