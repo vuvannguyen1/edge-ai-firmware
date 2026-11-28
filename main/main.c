@@ -155,7 +155,8 @@ typedef struct {
     const char *q;            /* cau hoi da normalize ("" = khong hoi) */
     TaskHandle_t waiter;
     /* ket qua */
-    int err, n, intent, target;
+    int err, n, intent, target, rule;
+    char qn[256];             /* cau hoi sau khi viet lai teencode (dua vao model, hien tren web) */
     det_t d[MAX_DETS];
     det_timing_t t;
     int us_pre, us_intent;
@@ -188,21 +189,23 @@ static void infer_task(void *arg)
     }
     ESP_LOGI(TAG, "selftest det: invoke min %.1f ms, tb %.1f ms (%d lan)", inv_min / 1000.f, inv_sum / 1000.f / RUNS, RUNS);
     static const char *const QS[] = {"co bao nhieu chai nuoc trong anh", "cai coc nam ben nao",
-                                     "trong anh co nhung do vat gi", "hom nay troi co mua khong"};
-    for (int k = 0; k < 4; k++) {
-        char q[64];
+                                     "trong anh co nhung do vat gi", "hom nay troi co mua khong",
+                                     "co bn cai dt z", "chuot may tinh mau gi", "co bao nhieu cai but"};
+    for (int k = 0; k < (int)(sizeof QS / sizeof QS[0]); k++) {
+        char q[64], qn[96];
         strlcpy(q, QS[k], sizeof q);
         normalize_text(q);
-        int target = -1;
+        int target = -1, rule = 0;
         int64_t t0 = esp_timer_get_time();
-        int it = infer_intent(q, &target);
-        ESP_LOGI(TAG, "selftest intent \"%s\" -> %s / %s (%.2f ms)", q, it >= 0 ? INTENT_NAMES[it] : "LOI",
-                 target >= 0 ? TARGET_NAMES[target] : "-", (esp_timer_get_time() - t0) / 1000.f);
+        int it = infer_intent_rules(q, qn, sizeof qn, &target, &rule);
+        ESP_LOGI(TAG, "selftest intent \"%s\" -> \"%s\" -> %s / %s%s%s (%.2f ms)", q, qn, it >= 0 ? INTENT_NAMES[it] : "LOI",
+                 target >= 0 ? TARGET_NAMES[target] : "-", rule ? " | luat: " : "", INTENT_RULE_NAMES[rule],
+                 (esp_timer_get_time() - t0) / 1000.f);
     }
     for (;;) {
         if (xQueueReceive(s_jobs, &j, portMAX_DELAY) != pdTRUE) continue;
         g_infer_busy = true;
-        j->err = 0; j->n = 0; j->intent = j->target = -1; j->loc = ""; j->answer[0] = 0;
+        j->err = 0; j->n = 0; j->intent = j->target = -1; j->rule = 0; j->qn[0] = 0; j->loc = ""; j->answer[0] = 0;
         int64_t t0 = esp_timer_get_time();
         if (j->src == SRC_SNAP) {
             if (camera_snap_to_model_input() != ESP_OK) j->err = 1;
@@ -215,7 +218,7 @@ static void infer_task(void *arg)
         if (!j->err && (j->n = infer_detect(j->d, MAX_DETS, &j->t)) < 0) j->err = 2;
         int64_t t1 = esp_timer_get_time();
         if (!j->err && j->q[0]) {
-            j->intent = infer_intent(j->q, &j->target);
+            j->intent = infer_intent_rules(j->q, j->qn, sizeof j->qn, &j->target, &j->rule);
             if (j->intent >= 0) make_answer(j->intent, j->target, j->d, j->n, j->answer, sizeof j->answer, &j->loc);
         }
         j->us_intent = (int)(esp_timer_get_time() - t1);
@@ -271,9 +274,10 @@ static esp_err_t run_post(httpd_req_t *req)
         p += snprintf(js + p, sizeof js - p, "%s{\"c\":\"%s\",\"s\":%.3f,\"b\":[%.4f,%.4f,%.4f,%.4f]}",
                       i ? "," : "", CLASS_NAMES[job.d[i].cls], job.d[i].score,
                       job.d[i].x1, job.d[i].y1, job.d[i].x2, job.d[i].y2);
-    snprintf(js + p, sizeof js - p, "],\"intent\":\"%s\",\"target\":\"%s\",\"loc\":\"%s\",\"answer\":\"%s\"}",
+    snprintf(js + p, sizeof js - p, "],\"intent\":\"%s\",\"target\":\"%s\",\"loc\":\"%s\",\"answer\":\"%s\","
+             "\"q\":\"%s\",\"rule\":\"%s\"}",
              job.intent >= 0 ? INTENT_NAMES[job.intent] : "", job.target >= 0 ? TARGET_NAMES[job.target] : "",
-             job.loc, job.answer);   /* answer khong chua dau " */
+             job.loc, job.answer, job.qn, INTENT_RULE_NAMES[job.rule]);   /* answer, qn khong chua dau " */
     ESP_LOGI(TAG, "%s: %d box | pre %.1f ms, invoke %.1f ms, post %.1f ms | intent %s (%.1f ms)",
              SRC_NAMES[src], job.n, job.us_pre / 1000.f, job.t.us_invoke / 1000.f,
              job.t.us_post / 1000.f, job.intent >= 0 ? INTENT_NAMES[job.intent] : "-", job.us_intent / 1000.f);

@@ -136,6 +136,78 @@ void encode_intent(const char *norm, const char *const *vocab, int nv,
     }
 }
 
+/* ---- Luat quanh model intent (= pipeline/intent/rules.py) ---- */
+#include "intent_rules.h"
+
+const char *const INTENT_RULE_NAMES[3] = {"", "cum tu ngoai pham vi", "vat ngoai 7 lop"};
+
+static const char *find_str(const char *const *keys, int n, const char *tok)
+{
+    for (int k = 0; k < n; k++) if (!strcmp(keys[k], tok)) return keys[k];
+    return NULL;
+}
+
+void intent_rewrite(const char *in, char *out, size_t sz)
+{
+    char toks[WORD_LEN * 2][32];                 /* tu da gop chu lap; cau dai hon bi cat (model chi doc 32 tu) */
+    int nt = 0;
+    for (const char *p = in; *p && nt < WORD_LEN * 2;) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        size_t w = 0;
+        while (*p && *p != ' ') {
+            char c = *p;
+            size_t run = 1;
+            while (p[run] == c) run++;
+            size_t emit = (c >= 'a' && c <= 'z' && run >= 3) ? 1 : run;   /* = re.sub(r"([a-z])\1{2,}", r"\1") */
+            for (size_t r = 0; r < emit && w < sizeof toks[0] - 1; r++) toks[nt][w++] = c;
+            p += run;
+        }
+        toks[nt++][w] = 0;
+    }
+    size_t o = 0;
+    out[0] = 0;
+    for (int i = 0; i < nt; i++) {
+        const char *rep = toks[i];
+        if (!strcmp(toks[i], BN_TOKEN)) {
+            const char *nxt = i + 1 < nt ? toks[i + 1] : "", *prv = i > 0 ? toks[i - 1] : "";
+            rep = (!*nxt || find_str(BN_BAN_NEXT, BN_BAN_NEXT_N, nxt) || find_str(BN_BAN_PREV, BN_BAN_PREV_N, prv))
+                  ? "ban" : "bao nhieu";
+        } else {
+            for (int k = 0; k < TEEN_SRC_N; k++)
+                if (!strcmp(TEEN_SRC[k], toks[i])) { rep = TEEN_DST[k]; break; }
+        }
+        size_t L = strlen(rep);
+        if (o + (o ? 1 : 0) + L >= sz) break;
+        if (o) out[o++] = ' ';
+        memcpy(out + o, rep, L);
+        o += L;
+        out[o] = 0;
+    }
+}
+
+/* cum p co trong t o ranh gioi tu (= " p " in " t ") */
+static int has_phrase(const char *t, const char *p)
+{
+    size_t L = strlen(p);
+    for (const char *s = t; (s = strstr(s, p)) != NULL; s++)
+        if ((s == t || s[-1] == ' ') && (s[L] == ' ' || s[L] == 0)) return 1;
+    return 0;
+}
+
+static int has_any(const char *t, const char *const *ps, int n)
+{
+    for (int k = 0; k < n; k++) if (has_phrase(t, ps[k])) return 1;
+    return 0;
+}
+
+int intent_oos_rule(const char *t, const char *const *in_phr, int n_in)
+{
+    if (has_any(t, ATTR_PHRASES, ATTR_PHRASES_N)) return 1;
+    if (has_any(t, OUT_OBJ_PHRASES, OUT_OBJ_PHRASES_N) && !has_any(t, in_phr, n_in)) return 2;
+    return 0;
+}
+
 static int argmax(const float *v, int n)
 {
     int b = 0;

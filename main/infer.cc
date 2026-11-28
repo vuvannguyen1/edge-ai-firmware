@@ -249,4 +249,13 @@ int infer_intent(const char *norm_q, int *target)
     return decode_intent(v, target);
 }
 
+int infer_intent_rules(const char *norm_q, char *rewritten, size_t sz, int *target, int *rule)
+{
+    intent_rewrite(norm_q, rewritten, sz);
+    int it = infer_intent(rewritten, target);
+    *rule = it >= 0 ? intent_oos_rule(rewritten, obj_phrases, obj_phrase_len) : 0;
+    if (*rule) { it = NUM_INTENTS - 1; *target = TARGET_UNSPEC; }      /* OUT_OF_SCOPE */
+    return it;
+}
+
 float *infer_class_thresh(void) { return s_thr; }

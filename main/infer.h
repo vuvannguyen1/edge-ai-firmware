@@ -17,6 +17,9 @@ void infer_input_rgb888(const uint8_t *rgb);                /* anh 320x240 RGB88
 void infer_input_rgb565(const uint8_t *fb);                 /* frame camera 320x240 RGB565 (byte cao truoc) */
 int infer_detect(det_t *out, int max, det_timing_t *t);     /* chay tren input da nap; so box, <0 loi */
 int infer_intent(const char *norm_q, int *target);          /* index INTENT_NAMES, <0 loi */
+/* Intent co luat (= pipeline/intent/rules.py): viet lai teencode (-> rewritten, sz byte) -> model -> luat ep
+ * OUT_OF_SCOPE (*rule = 1 thuoc tinh vat, 2 vat ngoai 7 lop, 0 khong). Tra index INTENT_NAMES, <0 loi */
+int infer_intent_rules(const char *norm_q, char *rewritten, size_t sz, int *target, int *rule);
 float *infer_class_thresh(void);                            /* mang NUM_CLASSES nguong score (doi duoc luc chay) */
 void infer_det_info(char *js, size_t sz);                   /* JSON: model nhung (so byte, crc), base_k, nguong */
 

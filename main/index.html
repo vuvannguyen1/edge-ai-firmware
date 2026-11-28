@@ -102,6 +102,7 @@
       <div class="hint" id="cvHint">Chưa chạy</div>
     </div>
     <div class="kv">
+      <span>Câu đưa vào model<br>(đã chuẩn hóa)</span><span id="qn">–</span>
       <span>Intent</span><b id="intent">–</b>
       <span>Trả lời</span><b id="answer">–</b>
       <span>Detect + Intent<br>(trên board)</span><b id="lat">–</b>
@@ -130,7 +131,7 @@ let img = null;   // Image hoac canvas (anh chup tu camera)
 
 function resetResult() {
   ctx.clearRect(0, 0, cv.width, cv.height); $('cvHint').hidden = false;
-  $('intent').textContent = $('answer').textContent = $('time').textContent = $('lat').textContent = $('tot').textContent = '–';
+  $('qn').textContent = $('intent').textContent = $('answer').textContent = $('time').textContent = $('lat').textContent = $('tot').textContent = '–';
   $('list').innerHTML = '<tr><td colspan="3">Chưa chạy</td></tr>';
 }
 
@@ -321,7 +322,9 @@ async function runInfer() {   // Run: detect (+ intent neu co cau hoi) tren anh 
       loadImg('/pre.jpg?' + Date.now()).then(im => draw(j.dets, im)).catch(() => {});
     $('lat').textContent = `${j.ms_total} ms`;
     $('tot').innerHTML = `<span style="color:${ok ? '#16a34a' : '#c62828'}">${(tot / 1000).toFixed(2)} s ${ok ? '✓ < 5 s' : '✗ vượt 5 s'}</span>`;
-    $('intent').textContent = !q ? 'Không có câu hỏi (chỉ detect)' : j.intent ? `${j.intent} · ${j.target}${j.loc ? ' · ' + j.loc : ''}` : '–';
+    $('qn').textContent = q ? (j.q || '–') : '–';
+    $('intent').textContent = !q ? 'Không có câu hỏi (chỉ detect)' : j.intent ?
+      `${j.intent} · ${j.target}${j.loc ? ' · ' + j.loc : ''}${j.rule ? ` (luật: ${j.rule})` : ''}` : '–';
     $('answer').textContent = j.answer || '–';
     $('time').textContent = `Detect ${(j.ms_pre + j.ms_det + j.ms_post).toFixed(1)} ms (nạp ảnh + tiền xử lý ${j.ms_pre}` +
       ` + suy luận ${j.ms_det} + hậu xử lý ${j.ms_post})` + (q ? ` · Intent ${j.ms_intent} ms` : '') +

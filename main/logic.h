@@ -44,6 +44,15 @@ void encode_intent(const char *norm, const char *const *vocab, int nv,
                    const char *const *phrases, const signed char *phrase_cls, int np,
                    int32_t word_ids[WORD_LEN], int32_t byte_ids[BYTE_LEN]);
 
+/* Luat quanh model intent (= pipeline/intent/rules.py, bang trong models/intent_rules.h):
+ * intent_rewrite: cau da normalize -> viet lai teencode / viet tat ("bn" -> "bao nhieu" | "ban", "dt" -> "dien thoai",
+ *   "ko" -> "khong"...), gop chu lap >= 3 lan ("naooo" -> "nao"). Ghi vao out (toi da sz - 1 ky tu, cat o ranh gioi tu).
+ * intent_oos_rule: tren cau da viet lai, tra 1 = hoi thuoc tinh vat (mau, gia, hang, nang, pin...), 2 = nhac vat ngoai
+ *   7 lop va khong nhac vat nao trong 7 lop (in_phr = obj_phrases), 0 = khong ap luat. Luat chi ep OUT_OF_SCOPE. */
+void intent_rewrite(const char *in, char *out, size_t sz);
+int intent_oos_rule(const char *t, const char *const *in_phr, int n_in);
+extern const char *const INTENT_RULE_NAMES[3];
+
 /* out15: 15 logit (scope 2 | operation 4 | target 9). Tra intent index (INTENT_NAMES), *target = index TARGET_NAMES */
 int decode_intent(const float *out15, int *target);
 
