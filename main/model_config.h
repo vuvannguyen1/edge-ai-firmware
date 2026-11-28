@@ -3,7 +3,7 @@
  *   detection r10 = model chung ket (runs/loop/r10/det_int8.tflite, 198.196 tham so, nguong runs/loop/r10/class_thresh.json):
  *     input int8 1x240x320x3 (RGB/255), 3 output NHWC
  *     60x80x12, 30x40x12, 15x20x12 = tx, ty, tw, th, obj, 7 class (stride 4, 8, 16)
- *   intent IntentSLMQA-v2 (runs/intent_slmqa_v2/intent_slmqa_v2_int8.tflite): input word_ids int32 [1,32] +
+ *   intent V4 last (Merlin-0109/edge_ai, last_v2_compatible.pt -> INT8, dinh dang IntentSLMQA-v2): input word_ids int32 [1,32] +
  *     byte_ids int32 [1,128] (thu tu trong file: byte truoc, nhan dien theo kich thuoc), output int8 [1,15] */
 #include "sdkconfig.h"
 #include "det_model.h"
