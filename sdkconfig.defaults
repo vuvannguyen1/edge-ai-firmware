@@ -1,11 +1,15 @@
 CONFIG_IDF_TARGET="esp32s3"
-CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# Board ESP32-S3 N16R8: flash 16 MB, QIO 80 MHz (trong so model doc tu flash qua cache: QIO nhanh gap ~2 lan DIO)
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
-# PSRAM bat buoc: tensor arena detection ~1.5 MB (conv1 out 240x320x16 int8).
-# Board N16R8 / N8R8 = Octal. Board Quad PSRAM -> CONFIG_SPIRAM_MODE_QUAD=y
+# PSRAM bat buoc: tensor arena detection v14 ~1,2 MB (tflite_cost.py). Board N16R8 = Octal.
+# 120 MHz octal la tinh nang thu nghiem (loi ngau nhien khi nhiet do doi ~20 do) -> giu 80 MHz
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
@@ -14,9 +18,27 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_LWIP_MAX_SOCKETS=16
 
-# Camera OV7670 (lay tu ov7670_webcam): DMA thang vao PSRAM, task camera o core 1
+# Camera OV7670: DMA thang vao PSRAM, cam_task o core 1 (uu tien cao hon task infer)
 CONFIG_OV7670_SUPPORT=y
 CONFIG_CAMERA_PSRAM_DMA=y
 CONFIG_CAMERA_CORE1=y
+
+# Cache o muc toi da cua ESP32-S3: data 64 KB / line 64 B / 8-way (baseline da co), instruction 16 -> 32 KB / 8-way
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+CONFIG_ESP32S3_DATA_CACHE_8WAYS=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_8WAYS=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_LINE_32B=y
+
+# Kernel esp-nn toi uu SIMD cho S3 (mac dinh cua esp-tflite-micro, ghi ro de khong bi tat)
+CONFIG_NN_OPTIMIZED=y
+
+# esp-nn chia kernel conv cho 2 core: Invoke -14%, ket qua giong het (do tren board 26/11)
+CONFIG_INFER_DUAL_CORE=y
+
+# Khong tiet kiem dien WiFi ca khi mat ket noi (tre/mat goi tren STA, xem main.c wifi_start)
+# CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE is not set
+
+# Chat luong JPEG stream camera (dung tren board thi dau)
+CONFIG_CAM_JPEG_QUALITY=35

@@ -32,6 +32,8 @@
   table { width:100%; border-collapse:collapse; font-size:14px; }
   td, th { text-align:left; padding:8px; border-bottom:1px solid var(--line); }
   th { color:var(--mute); font-weight:500; }
+  input[type=range] { width:100%; }
+  details { margin-top:10px; font-size:14px; } summary { cursor:pointer; color:var(--acc); }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -61,9 +63,38 @@
     <div class="row">
       <button id="camOn">Stream</button>
       <button id="camOff" class="ghost">Stop</button>
-      <button id="camShot" class="ghost" disabled>Chụp ảnh</button>
+      <button id="camShot" disabled>Chụp + Detect</button>
+      <button id="camSave" class="ghost" disabled>Lưu ảnh</button>
     </div>
     <div class="msg" id="camMsg" role="status"></div>
+    <div class="msg" id="camStat">–</div>
+    <div class="msg" id="snapStat"></div>
+    <details open>
+      <summary>Tiền xử lý ảnh trước Detect</summary>
+      <label for="bright">Độ sáng: <b id="brightV"></b></label>
+      <input id="bright" type="range" min="-100" max="100" step="5">
+      <label for="contrast">Tương phản: <b id="contrastV"></b>%</label>
+      <input id="contrast" type="range" min="50" max="200" step="5">
+      <label for="gamma">Gamma (lớn = sáng vùng tối): <b id="gammaV"></b>%</label>
+      <input id="gamma" type="range" min="50" max="200" step="5">
+      <label for="psat">Bão hòa: <b id="psatV"></b>%</label>
+      <input id="psat" type="range" min="0" max="200" step="5">
+      <div class="row"><button id="preReset" class="ghost">Mặc định (giữ nguyên ảnh)</button></div>
+      <div class="msg">Áp lên ảnh camera ngay trước khi đưa vào model, lưu trên board (khởi động lại vẫn giữ).
+        Mặc định = ảnh gốc, đúng như lúc train. Chỉnh xong tự chạy lại Detect trên ảnh vừa chụp;
+        khung Kết quả hiện ảnh sau tiền xử lý.</div>
+    </details>
+    <details>
+      <summary>Chỉnh camera</summary>
+      <label for="ae">Độ sáng phơi sáng (AE): <b id="aeV"></b></label>
+      <input id="ae" type="range" min="32" max="200" step="4">
+      <label for="sat">Bão hòa màu: <b id="satV"></b>%</label>
+      <input id="sat" type="range" min="50" max="250" step="10">
+      <label for="clk">Chia clock cảm biến (CLKRC, nhỏ = nhiều FPS hơn): <b id="clkV"></b></label>
+      <input id="clk" type="range" min="0" max="3" step="1">
+      <label for="jq">Nén JPEG stream (lớn = nhẹ, nhanh hơn): <b id="jqV"></b></label>
+      <input id="jq" type="range" min="8" max="40" step="2">
+    </details>
   </section>
 
   <section>
@@ -75,8 +106,16 @@
     <div class="kv">
       <span>Intent</span><b id="intent">–</b>
       <span>Trả lời</span><b id="answer">–</b>
-      <span>Thời gian</span><span id="time">–</span>
+      <span>Detect + Intent<br>(trên board)</span><b id="lat">–</b>
+      <span>Tổng từ lúc bấm<br>(giới hạn 5 s)</span><b id="tot">–</b>
+      <span>Chi tiết</span><span id="time">–</span>
     </div>
+    <details id="thrBox">
+      <summary>Ngưỡng score theo lớp</summary>
+      <div id="thrList"></div>
+      <div class="msg">Box lớp c được giữ khi score &gt; ngưỡng của lớp c. Mặc định chọn trên ảnh OV7670 valid
+        đã gán nhãn (<code>tune_class_thresh.py</code>), nhúng trong firmware; chỉnh ở đây chỉ có tác dụng tới khi khởi động lại.</div>
+    </details>
     <table>
       <thead><tr><th>#</th><th>Đối tượng</th><th>Score</th></tr></thead>
       <tbody id="list"><tr><td colspan="3">Chưa chạy</td></tr></tbody>
@@ -93,7 +132,7 @@ let img = null;   // Image hoac canvas (anh chup tu camera)
 
 function resetResult() {
   ctx.clearRect(0, 0, cv.width, cv.height); $('cvHint').hidden = false;
-  $('intent').textContent = $('answer').textContent = $('time').textContent = '–';
+  $('intent').textContent = $('answer').textContent = $('time').textContent = $('lat').textContent = $('tot').textContent = '–';
   $('list').innerHTML = '<tr><td colspan="3">Chưa chạy</td></tr>';
 }
 
@@ -107,9 +146,9 @@ function setImage(src, note) {   // dua anh vao khung Anh goc (tu file hoac tu c
   $('run').disabled = false; $('status').className = 'msg'; $('status').textContent = note;
 }
 
-function draw(dets) {   // ve len anh ket qua rieng, anh goc giu nguyen
+function draw(dets, base) {   // ve len anh ket qua rieng (anh sau tien xu ly neu co), anh goc giu nguyen
   $('cvHint').hidden = true;
-  ctx.drawImage(img, 0, 0, cv.width, cv.height);
+  ctx.drawImage(base || img, 0, 0, cv.width, cv.height);
   ctx.lineWidth = 3; ctx.font = 'bold 16px system-ui';
   for (const d of dets || []) {
     const col = COLORS[NAMES.indexOf(d.c) % COLORS.length];
@@ -125,7 +164,7 @@ function draw(dets) {   // ve len anh ket qua rieng, anh goc giu nguyen
 $('file').onchange = e => {
   const f = e.target.files[0]; if (!f) return;
   const im = new Image();
-  im.onload = () => setImage(im, `Ảnh tải lên ${im.width}×${im.height}`);
+  im.onload = () => { setImage(im, `Ảnh tải lên ${im.width}×${im.height}`); src = 'upload'; };
   im.src = URL.createObjectURL(f);
 };
 
@@ -138,10 +177,11 @@ cam.onload = () => {
   $('camHint').hidden = true; $('camShot').disabled = false;
   camMsg('Camera live · QVGA 320×240');
 };
-cam.onerror = () => {
+const camErr = () => {
   cam.hidden = true; $('camHint').hidden = false; $('camShot').disabled = true;
   camMsg('Không có camera (hoặc camera lỗi).', true);
 };
+cam.onerror = camErr;
 $('camOn').onclick = () => {
   cam.hidden = false; camMsg('Đang kết nối camera...');
   cam.src = `http://${location.hostname}:81/stream?${Date.now()}`;
@@ -150,40 +190,169 @@ $('camOff').onclick = () => {
   cam.removeAttribute('src'); cam.hidden = true; $('camHint').hidden = false; $('camShot').disabled = true;
   camMsg('Đã dừng.');
 };
-$('camShot').onclick = () => {   // chi chup frame dang hien va luu file, khong dua vao model
-  const c = document.createElement('canvas');
-  c.width = cam.naturalWidth || W; c.height = cam.naturalHeight || H;
-  c.getContext('2d').drawImage(cam, 0, 0, c.width, c.height);
-  c.toBlob(b => {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(b);
-    a.download = `camera_${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
-    a.click(); URL.revokeObjectURL(a.href);
-    camMsg(`Đã chụp ${c.width}×${c.height}: ${a.download}`);
-  }, 'image/jpeg', 0.92);
+// src: 'camera' = chua chup (Run se chup truoc), 'snap' = anh vua chup (giu tren board), 'upload' = anh tai len
+let src = 'camera';
+let snapBlob = null;
+const loadImg = u => new Promise((ok, no) => {
+  const im = new Image(); im.onload = () => ok(im); im.onerror = () => no(new Error('tải ảnh lỗi')); im.src = u;
+});
+async function snap() {   // board chup frame, giu lai ban RGB565, tra JPEG -> nap vao Anh goc
+  const r = await fetch('/snap?' + Date.now());
+  if (!r.ok) throw new Error(await r.text());
+  snapBlob = await r.blob();
+  const im = await loadImg(URL.createObjectURL(snapBlob));
+  setImage(im, 'Ảnh chụp từ camera ESP32 (Detect chạy trên đúng ảnh này)');
+  src = 'snap'; $('camSave').disabled = false; snapStats(im);
+}
+// Tam dung stream MJPEG trong luc Chup + Detect: khong tranh bang thong WiFi voi anh chup / ket qua
+function pauseStream() {
+  if (cam.hidden || !cam.getAttribute('src')) return false;
+  cam.onerror = null; cam.removeAttribute('src'); return true;
+}
+function resumeStream(was) {
+  if (!was) return;
+  cam.onerror = camErr; cam.src = `http://${location.hostname}:81/stream?${Date.now()}`;
+}
+$('camShot').onclick = async () => {   // Chup + Detect + Intent, do thoi gian tu luc bam
+  const t0 = performance.now();
+  $('camShot').disabled = true; camMsg('Đang chụp...');
+  const was = pauseStream();
+  try {
+    await snap();
+    const tSnap = performance.now() - t0;
+    camMsg(`Đã chụp 320×240 (${Math.round(tSnap)} ms)`);
+    await runInfer(t0, tSnap);
+  } catch (e) { camMsg('Chụp lỗi: ' + e.message, true); }
+  resumeStream(was);
+  $('camShot').disabled = false;
 };
+// Do sang / bao hoa cua anh vua chup so voi anh train (297 anh thuc: sang tb 93, p5-p95 83-106; bao hoa 119, 67-141)
+// Cach tinh giong OpenCV: sang = 0.299R + 0.587G + 0.114B; bao hoa HSV = (max - min) / max * 255
+function snapStats(im) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d'); x.drawImage(im, 0, 0, W, H);
+  const d = x.getImageData(0, 0, W, H).data;
+  let sy = 0, ss = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    sy += 0.299 * r + 0.587 * g + 0.114 * b; ss += mx ? (mx - mn) * 255 / mx : 0;
+  }
+  const n = W * H, y = sy / n, sat = ss / n;
+  const tag = (v, lo, hi, low, high) => v < lo ? `<b style="color:#d97706">${low}</b>` : v > hi ? `<b style="color:#d97706">${high}</b>` : '<b style="color:#16a34a">đạt</b>';
+  $('snapStat').innerHTML = `Ảnh chụp: độ sáng <b>${y.toFixed(0)}</b> (ảnh train 83–106) ${tag(y, 83, 106, '→ tăng AE', '→ giảm AE')}` +
+    ` · bão hòa <b>${sat.toFixed(0)}</b> (ảnh train 67–141) ${tag(sat, 67, 141, '→ tăng Bão hòa', '→ giảm Bão hòa')}`;
+}
+$('camSave').onclick = () => {   // luu anh vua chup (thu thap du lieu OV7670 de gan nhan / fine-tune)
+  if (!snapBlob) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(snapBlob);
+  a.download = `ov7670_${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
+  a.click(); URL.revokeObjectURL(a.href);
+};
+
+// Chinh camera luc chay: GET /cam?ae=&sat=&clk=&q= ; doc FPS stream moi 2 s
+const CAMKEYS = {ae: 'ae', sat: 'sat', clk: 'clk', jq: 'q'};
+function showCam(c) {
+  for (const [id, k] of Object.entries(CAMKEYS)) { $(id).value = c[k]; $(id + 'V').textContent = c[k]; }
+  $('camStat').textContent = (c.fps ? `Stream ${c.fps} FPS · chụp ${c.cap} ms · nén ${c.enc} ms · gửi ${c.send} ms · ${c.kb} KB/khung` : 'Stream: chưa có số liệu') +
+    (c.rssi ? ` · WiFi ${c.rssi} dBm${c.rssi < -75 ? ' (YẾU)' : c.rssi < -67 ? ' (trung bình)' : ''}` : '');
+}
+let camTimer = null;
+for (const id of Object.keys(CAMKEYS)) {
+  $(id).oninput = () => { $(id + 'V').textContent = $(id).value; };
+  $(id).onchange = () => {
+    const qs = Object.entries(CAMKEYS).map(([i, k]) => `${k}=${$(i).value}`).join('&');
+    fetch('/cam?' + qs).then(r => r.json()).then(showCam).catch(() => {});
+  };
+}
+async function pollCam() {
+  if (!$('run').dataset.busy) {
+    try {
+      showCam(await (await fetch('/cam')).json());
+      if (src !== 'upload') $('run').disabled = false;   // co camera: Run duoc ngay (chua chup thi tu chup truoc)
+    } catch (e) {}
+  }
+  camTimer = setTimeout(pollCam, 2000);
+}
+pollCam();
 $('camOn').onclick();
 
-$('run').onclick = async () => {
-  $('run').disabled = true; $('status').className = 'msg'; $('status').textContent = 'Đang chạy...';
+// Nguong score rieng tung lop: GET /thr (doc), /thr?<lop>=<nguong> (doi)
+async function loadThr() {
   try {
-    // resize kieu stretch ve 320x240 giong cv2.resize trong notebook
-    const oc = document.createElement('canvas'); oc.width = W; oc.height = H;
-    const octx = oc.getContext('2d'); octx.drawImage(img, 0, 0, W, H);
-    const rgba = octx.getImageData(0, 0, W, H).data, rgb = new Uint8Array(W * H * 3);
-    for (let i = 0, j = 0; i < rgba.length; i += 4) { rgb[j++] = rgba[i]; rgb[j++] = rgba[i+1]; rgb[j++] = rgba[i+2]; }
-    // vocab TextCNN la tieng Viet khong dau
+    const t = await (await fetch('/thr')).json();
+    $('thrList').innerHTML = '';
+    for (const n of NAMES) {
+      const lab = document.createElement('label');
+      lab.innerHTML = `${n}: <b>${t[n].toFixed(3)}</b>`;
+      const r = document.createElement('input');
+      Object.assign(r, {type: 'range', min: 0.05, max: 0.9, step: 0.025, value: t[n]});
+      r.oninput = () => { lab.querySelector('b').textContent = (+r.value).toFixed(3); };
+      r.onchange = () => fetch(`/thr?${n}=${r.value}`).catch(() => {});
+      $('thrList').append(lab, r);
+    }
+  } catch (e) {}
+}
+loadThr();
+
+// Tien xu ly anh camera: GET /pre (doc), /pre?bright=&contrast=&gamma=&sat= (doi + luu), /pre?reset=1
+const PREKEYS = {bright: 'bright', contrast: 'contrast', gamma: 'gamma', psat: 'sat'};
+let preDefault = true;   // tien xu ly = giu nguyen anh -> anh ket qua chinh la anh chup, khong can tai /pre.jpg
+function showPre(p) {
+  for (const [id, k] of Object.entries(PREKEYS)) { $(id).value = p[k]; $(id + 'V').textContent = p[k]; }
+  preDefault = p.bright === 0 && p.contrast === 100 && p.gamma === 100 && p.sat === 100;
+}
+async function setPre(qs) {
+  try {
+    showPre(await (await fetch('/pre?' + qs)).json());
+    if (src === 'snap' && !$('run').dataset.busy) runInfer();   // chay lai tren anh vua chup de thay hieu qua
+  } catch (e) {}
+}
+for (const id of Object.keys(PREKEYS)) {
+  $(id).oninput = () => { $(id + 'V').textContent = $(id).value; };
+  $(id).onchange = () => setPre(Object.entries(PREKEYS).map(([i, k]) => `${k}=${$(i).value}`).join('&'));
+}
+$('preReset').onclick = () => setPre('reset=1');
+fetch('/pre').then(r => r.json()).then(showPre).catch(() => {});
+
+const ms = v => `${Math.round(v)} ms`;
+async function runInfer(t0 = performance.now(), tSnap = 0) {
+  if ($('run').dataset.busy) return;
+  $('run').disabled = true; $('run').dataset.busy = 1; $('status').className = 'msg'; $('status').textContent = 'Đang chạy...';
+  try {
+    // vocab intent la tieng Viet khong dau
     const q = $('q').value.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D')
       .replace(/[^\x20-\x7e]/g, ' ').slice(0, 500);
-    const body = new Uint8Array(rgb.length + q.length); body.set(rgb); body.set(new TextEncoder().encode(q), rgb.length);
+    const qb = new TextEncoder().encode(q);
+    let body, url = '/run';
+    if (src !== 'upload') {      // anh camera: dung anh vua chup tren board (chua chup -> chup ngay), chi gui cau hoi
+      if (src !== 'snap') { await snap(); tSnap = performance.now() - t0; }
+      url = '/run?src=snap'; body = qb;
+    } else {
+      // resize kieu stretch ve 320x240 giong cv2.resize trong notebook
+      const oc = document.createElement('canvas'); oc.width = W; oc.height = H;
+      const octx = oc.getContext('2d'); octx.drawImage(img, 0, 0, W, H);
+      const rgba = octx.getImageData(0, 0, W, H).data, rgb = new Uint8Array(W * H * 3);
+      for (let i = 0, j = 0; i < rgba.length; i += 4) { rgb[j++] = rgba[i]; rgb[j++] = rgba[i+1]; rgb[j++] = rgba[i+2]; }
+      body = new Uint8Array(rgb.length + qb.length); body.set(rgb); body.set(qb, rgb.length);
+    }
+    const tReq = performance.now();
 
-    const r = await fetch('/run', { method: 'POST', body });
+    const r = await fetch(url, { method: 'POST', body });
     if (!r.ok) throw new Error(await r.text());
     const j = await r.json();
-    draw(j.dets);
-    $('intent').textContent = j.intent || '–';
+    const tRun = performance.now() - tReq;
+    draw(j.dets);                      // ket qua hien ngay tren anh chup -> dung dong ho
+    const tot = performance.now() - t0, ok = tot < 5000;
+    if (j.src === 'snap' && !preDefault)   // co tien xu ly: ve lai len anh SAU xu ly (dung anh model nhan), ngoai dong ho
+      loadImg('/pre.jpg?' + Date.now()).then(im => draw(j.dets, im)).catch(() => {});
+    $('lat').textContent = `${j.ms_total} ms`;
+    $('tot').innerHTML = `<span style="color:${ok ? '#16a34a' : '#c62828'}">${(tot / 1000).toFixed(2)} s ${ok ? '✓ < 5 s' : '✗ vượt 5 s'}</span>`;
+    $('intent').textContent = j.intent ? `${j.intent} · ${j.target}${j.loc ? ' · ' + j.loc : ''}` : '–';
     $('answer').textContent = j.answer || '–';
-    $('time').textContent = `detect ${j.ms_det} ms · intent ${j.ms_intent} ms`;
+    $('time').textContent = (tSnap ? `Chụp + tải ảnh ${ms(tSnap)} · ` : '') +
+      `Detect ${(j.ms_pre + j.ms_det + j.ms_post).toFixed(1)} ms (nạp ảnh + tiền xử lý ${j.ms_pre} + suy luận ${j.ms_det}` +
+      ` + hậu xử lý ${j.ms_post}) · Intent ${j.ms_intent} ms · gửi/nhận ${ms(tRun - j.ms_total)} · vẽ ${ms(performance.now() - tReq - tRun)} (${j.src})`;
     $('list').innerHTML = j.dets.length ? '' : '<tr><td colspan="3">Không phát hiện đối tượng</td></tr>';
     j.dets.forEach((d, i) => {
       const tr = $('list').insertRow();
@@ -193,8 +362,9 @@ $('run').onclick = async () => {
   } catch (e) {
     $('status').className = 'msg err'; $('status').textContent = 'Lỗi: ' + e.message;
   }
-  $('run').disabled = false;
-};
+  $('run').disabled = false; delete $('run').dataset.busy;
+}
+$('run').onclick = () => runInfer();
 </script>
 </body>
 </html>

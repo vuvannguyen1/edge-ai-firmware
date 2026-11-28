@@ -6,7 +6,7 @@ dependencies:
       require: private
       version: '>=5.1'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.5.0
   espressif/esp-tflite-micro:
@@ -50,11 +50,12 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 5.5.0
+    version: 5.3.2
 direct_dependencies:
+- espressif/esp-nn
 - espressif/esp-tflite-micro
 - espressif/esp32-camera
 - idf
-manifest_hash: 062171d93262ce205f4e886d78ea283193adf0a5dece435a1d50287edbd4081c
+manifest_hash: 72b1374ae48269c86f1736088c630feb860129f46596643002affc3dcdccddd3
 target: esp32s3
 version: 2.0.0

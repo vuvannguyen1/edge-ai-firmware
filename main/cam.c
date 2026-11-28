@@ -11,9 +11,17 @@
 #include "esp_camera.h"
 #include "img_converters.h"
 #include "sdkconfig.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
+#include "lwip/sockets.h"
+#include "esp_wifi.h"
 #include "cam.h"
+#include "infer.h"
 
 static const char *TAG = "cam";
+static bool s_cam_ok;
+volatile bool g_infer_busy;
 
 #define CAM_PIN_PWDN   -1   /* PWDN noi GND */
 #define CAM_PIN_RESET  -1   /* RST noi 3.3V */
@@ -32,7 +40,6 @@ static const char *TAG = "cam";
 #define CAM_PIN_HREF   15
 #define CAM_PIN_PCLK   13
 
-#define JPEG_QUALITY_PERCENT  (100 - (CONFIG_CAM_JPEG_QUALITY * 100 / 63))
 
 /* Thanh ghi chat luong anh OV7670 (gamma, AEC/AGC, AWB, ma tran mau) lay tu driver Linux
  * drivers/media/i2c/ov7670.c. Driver esp32-camera chi ghi bo toi gian -> anh chay sang, am tim.
@@ -63,6 +70,37 @@ static const uint8_t OV7670_QUALITY_REGS[][2] = {
     {0x79,0x02},{0xc8,0xc0},{0x79,0x03},{0xc8,0x40},{0x79,0x05},{0xc8,0x30},{0x79,0x26},
     {0x14,0x38},{0x4f,0xb3},{0x50,0xb3},{0x51,0x00},{0x52,0x3d},{0x53,0xa7},{0x54,0xe4},{0x3d,0xc0},
 };
+
+/* ---- Tham so camera chinh luc chay qua web (GET /cam?ae=&sat=&clk=&q=) ----
+ * ae : muc sang muc tieu cua AEC (AEW = ae+8, AEB = ae-8). Bang thanh ghi goc dung 0xa0/0x90 -> anh chay
+ *      sang (do sang TB ~203 so voi ~93 cua anh train) -> mac dinh ha xuong 0x60.
+ * sat: % he so ma tran mau (0x4f..0x54) so voi bo cua driver Linux (100 = giu nguyen).
+ * clk: CLKRC (FPS cam bien = max / (clk + 1)); q: chat luong JPEG stream (5..63, nho = dep, cham hon). */
+extern int SCCB_Write(uint8_t, uint8_t, uint8_t);
+static uint8_t s_addr;
+static int s_ae = 0x60, s_sat = 100, s_clkrc = CONFIG_CAM_CLKRC, s_jq = CONFIG_CAM_JPEG_QUALITY;
+static volatile float s_fps;
+static volatile int s_cap_ms, s_enc_ms, s_send_ms, s_kb;
+static uint8_t *s_snap;                  /* frame RGB565 cua lan "Chup anh" gan nhat (PSRAM) */
+static bool s_snap_ok;
+
+/* JPEG anh chup / anh sau tien xu ly gui ve web (chi de xem; model nhan RGB565 goc khong nen).
+ * 80: ~10-25 KB, tai nhanh hon ~2 lan so voi 92 tren WiFi yeu */
+#define SNAP_JPEG_Q 80
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static void cam_apply(void)
+{
+    if (!s_addr) return;
+    int aew = clampi(s_ae + 8, 0, 255), aeb = clampi(s_ae - 8, 0, 255);
+    SCCB_Write(s_addr, 0x24, aew);                                          /* AEW */
+    SCCB_Write(s_addr, 0x25, aeb);                                          /* AEB */
+    SCCB_Write(s_addr, 0x26, (clampi((aew >> 4) + 1, 0, 15) << 4) | clampi((aeb >> 4) - 1, 0, 15));   /* VPT */
+    static const uint8_t MTX[6] = {0xb3, 0xb3, 0x00, 0x3d, 0xa7, 0xe4};    /* MTX1..6, dau o 0x58 giu nguyen */
+    for (int k = 0; k < 6; k++) SCCB_Write(s_addr, 0x4f + k, clampi(MTX[k] * s_sat / 100, 0, 255));
+    SCCB_Write(s_addr, 0x11, s_clkrc);                                      /* CLKRC */
+}
 
 static esp_err_t camera_init(void)
 {
@@ -101,7 +139,6 @@ static esp_err_t camera_init(void)
         ESP_LOGI(TAG, "Sensor PID=0x%02x VER=0x%02x", s->id.PID, s->id.VER);
         /* Driver ov7670 doc CLKRC qua SCCB bi loi (tra ve 0xa1) roi ghi lai -> clock chia 34, ~1 FPS.
          * shortcut: ghi de CLKRC sau init, bo khi driver esp32-camera sua loi doc SCCB. */
-        extern int SCCB_Write(uint8_t, uint8_t, uint8_t);
         SCCB_Write(s->slv_addr, 0x11, CONFIG_CAM_CLKRC);
         for (size_t i = 0; i < sizeof(OV7670_QUALITY_REGS) / sizeof(OV7670_QUALITY_REGS[0]); i++) {
             if (SCCB_Write(s->slv_addr, OV7670_QUALITY_REGS[i][0], OV7670_QUALITY_REGS[i][1]) != 0) {
@@ -116,6 +153,8 @@ static esp_err_t camera_init(void)
         SCCB_Write(s->slv_addr, 0x19, vs >> 2);                                  /* VSTRT */
         SCCB_Write(s->slv_addr, 0x1a, ve >> 2);                                  /* VSTOP */
         SCCB_Write(s->slv_addr, 0x03, ((ve & 3) << 2) | (vs & 3));               /* VREF */
+        s_addr = s->slv_addr;
+        cam_apply();                     /* de AE/mau/CLKRC theo tham so mac dinh ben duoi */
     }
     return ESP_OK;
 }
@@ -123,13 +162,16 @@ static esp_err_t camera_init(void)
 #define STREAM_BOUNDARY "frameboundary1234567890"
 static const char *STREAM_CT   = "multipart/x-mixed-replace;boundary=" STREAM_BOUNDARY;
 static const char *STREAM_SEP  = "\r\n--" STREAM_BOUNDARY "\r\n";
-static const char *STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+#define STREAM_PART_FMT "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n"
 
 static esp_err_t stream_handler(httpd_req_t *req)
 {
     esp_err_t res = httpd_resp_set_type(req, STREAM_CT);
     if (res != ESP_OK) return res;
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    /* Moi khung gom nhieu lan gui nho -> Nagle + delayed ACK lam moi khung cho ~100 ms tren SoftAP. Tat Nagle. */
+    int fd = httpd_req_to_sockfd(req), one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
     /* Thong ke FPS: cong don thoi gian tung buoc, in log moi giay */
     int frames = 0;
@@ -137,6 +179,10 @@ static esp_err_t stream_handler(httpd_req_t *req)
     int64_t t_win = esp_timer_get_time();
 
     while (true) {
+        if (g_infer_busy) {                                    /* nhuong CPU + PSRAM cho Invoke() */
+            while (g_infer_busy) vTaskDelay(pdMS_TO_TICKS(5));
+            t_win = esp_timer_get_time(); frames = 0; t_cap = t_enc = t_send = bytes = 0;   /* khong tinh luc dung */
+        }
         int64_t t0 = esp_timer_get_time();
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) {
@@ -147,7 +193,7 @@ static esp_err_t stream_handler(httpd_req_t *req)
         int64_t t1 = esp_timer_get_time();
         uint8_t *jpg = NULL;
         size_t len = 0;
-        bool ok = frame2jpg(fb, JPEG_QUALITY_PERCENT, &jpg, &len);
+        bool ok = frame2jpg(fb, 100 - s_jq * 100 / 63, &jpg, &len);
         esp_camera_fb_return(fb);
         if (!ok) {
             ESP_LOGE(TAG, "JPEG compression failed");
@@ -156,11 +202,10 @@ static esp_err_t stream_handler(httpd_req_t *req)
         }
         int64_t t2 = esp_timer_get_time();
 
-        char hdr[80];
-        size_t hlen = snprintf(hdr, sizeof(hdr), STREAM_PART, (unsigned)len);
+        char hdr[128];                                           /* ranh gioi + header gop 1 lan gui */
+        size_t hlen = snprintf(hdr, sizeof(hdr), "%s" STREAM_PART_FMT, STREAM_SEP, (unsigned)len);
 
-        res = httpd_resp_send_chunk(req, STREAM_SEP, strlen(STREAM_SEP));
-        if (res == ESP_OK) res = httpd_resp_send_chunk(req, hdr, hlen);
+        res = httpd_resp_send_chunk(req, hdr, hlen);
         if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)jpg, len);
         free(jpg);
         if (res != ESP_OK) break;
@@ -172,19 +217,151 @@ static esp_err_t stream_handler(httpd_req_t *req)
             ESP_LOGI(TAG, "FPS %.1f | cap %lldms enc %lldms send %lldms | %lldKB/frame",
                      frames * 1e6 / (t3 - t_win), t_cap / frames / 1000, t_enc / frames / 1000,
                      t_send / frames / 1000, bytes / frames / 1024);
+            s_fps = frames * 1e6f / (t3 - t_win);
+            s_cap_ms = t_cap / frames / 1000; s_enc_ms = t_enc / frames / 1000;
+            s_send_ms = t_send / frames / 1000; s_kb = bytes / frames / 1024;
             frames = 0; t_cap = t_enc = t_send = bytes = 0; t_win = t3;
         }
     }
     return res;
 }
 
+bool camera_ready(void) { return s_cam_ok; }
+
+esp_err_t camera_to_model_input(void)
+{
+    if (!s_cam_ok) return ESP_ERR_INVALID_STATE;
+    camera_fb_t *fb = esp_camera_fb_get();          /* CAMERA_GRAB_LATEST -> frame moi nhat */
+    if (!fb) return ESP_FAIL;
+    esp_err_t r = ESP_OK;
+    if (fb->format != PIXFORMAT_RGB565 || fb->width != IMG_W || fb->height != IMG_H) {
+        ESP_LOGE(TAG, "frame %dx%d format %d, can 320x240 RGB565", fb->width, fb->height, fb->format);
+        r = ESP_ERR_INVALID_SIZE;
+    } else {
+        infer_input_rgb565(fb->buf);
+        if (!s_snap) s_snap = heap_caps_malloc(IMG_W * IMG_H * 2, MALLOC_CAP_SPIRAM);
+        if (s_snap) { memcpy(s_snap, fb->buf, IMG_W * IMG_H * 2); s_snap_ok = true; }   /* cho GET /last.jpg */
+    }
+    esp_camera_fb_return(fb);
+    return r;
+}
+
+/* GET /last.jpg: JPEG cua dung khung hinh lan suy luan / lan chup gan nhat (web ve box len anh nay) */
+static esp_err_t last_handler(httpd_req_t *req)
+{
+    if (!s_snap_ok) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "chua co anh");
+    camera_fb_t fb = {.buf = s_snap, .len = IMG_W * IMG_H * 2, .width = IMG_W, .height = IMG_H,
+                      .format = PIXFORMAT_RGB565};
+    uint8_t *jpg = NULL;
+    size_t len = 0;
+    if (!frame2jpg(&fb, 92, &jpg, &len)) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JPEG loi");
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t r = httpd_resp_send(req, (const char *)jpg, len);
+    free(jpg);
+    return r;
+}
+
+/* GET /pre.jpg: anh chup gan nhat SAU tien xu ly (/pre) = anh detection thuc su nhan (web ve box len anh nay) */
+static esp_err_t pre_jpg_handler(httpd_req_t *req)
+{
+    static uint8_t *buf;
+    if (!s_snap_ok) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "chua co anh");
+    if (!buf) buf = heap_caps_malloc(IMG_W * IMG_H * 2, MALLOC_CAP_SPIRAM);
+    if (!buf) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "het PSRAM");
+    infer_pre_rgb565(s_snap, buf);
+    camera_fb_t fb = {.buf = buf, .len = IMG_W * IMG_H * 2, .width = IMG_W, .height = IMG_H,
+                      .format = PIXFORMAT_RGB565};
+    uint8_t *jpg = NULL;
+    size_t len = 0;
+    if (!frame2jpg(&fb, SNAP_JPEG_Q, &jpg, &len)) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JPEG loi");
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t r = httpd_resp_send(req, (const char *)jpg, len);
+    free(jpg);
+    return r;
+}
+
+esp_err_t camera_snap_to_model_input(void)
+{
+    if (!s_snap_ok) return ESP_ERR_INVALID_STATE;
+    infer_input_rgb565(s_snap);
+    return ESP_OK;
+}
+
+/* GET /snap: chup frame moi nhat, giu ban RGB565 tren board (de /run?src=snap dung dung anh nay), tra JPEG */
+static esp_err_t snap_handler(httpd_req_t *req)
+{
+    if (!s_snap) s_snap = heap_caps_malloc(IMG_W * IMG_H * 2, MALLOC_CAP_SPIRAM);
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!s_snap || !fb) {
+        if (fb) esp_camera_fb_return(fb);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "chup anh loi");
+    }
+    if (fb->format != PIXFORMAT_RGB565 || fb->width != IMG_W || fb->height != IMG_H) {
+        esp_camera_fb_return(fb);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "frame khong phai 320x240 RGB565");
+    }
+    memcpy(s_snap, fb->buf, IMG_W * IMG_H * 2);
+    s_snap_ok = true;
+    uint8_t *jpg = NULL;
+    size_t len = 0;
+    bool ok = frame2jpg(fb, SNAP_JPEG_Q, &jpg, &len);
+    esp_camera_fb_return(fb);
+    if (!ok) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JPEG loi");
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t r = httpd_resp_send(req, (const char *)jpg, len);
+    free(jpg);
+    return r;
+}
+
+/* GET /cam[?ae=96&sat=100&clk=1&q=12]: doi tham so (neu co) va tra JSON tham so + FPS stream */
+static esp_err_t cam_handler(httpd_req_t *req)
+{
+    char qs[96], v[12];
+    if (httpd_req_get_url_query_str(req, qs, sizeof qs) == ESP_OK &&
+        httpd_query_key_value(qs, "stop", v, sizeof v) == ESP_OK && s_cam_ok) {   /* chan doan nhieu: tat camera */
+        s_cam_ok = false;
+        vTaskDelay(pdMS_TO_TICKS(300));
+        esp_camera_deinit();
+        return httpd_resp_sendstr(req, "da tat camera (khoi dong lai de bat)");
+    }
+    if (httpd_req_get_url_query_str(req, qs, sizeof qs) == ESP_OK) {
+        if (httpd_query_key_value(qs, "ae", v, sizeof v) == ESP_OK) s_ae = clampi(atoi(v), 16, 240);
+        if (httpd_query_key_value(qs, "sat", v, sizeof v) == ESP_OK) s_sat = clampi(atoi(v), 0, 250);
+        if (httpd_query_key_value(qs, "clk", v, sizeof v) == ESP_OK) s_clkrc = clampi(atoi(v), 0, 31);
+        if (httpd_query_key_value(qs, "q", v, sizeof v) == ESP_OK) s_jq = clampi(atoi(v), 5, 63);
+        cam_apply();
+    }
+    char js[200];
+    wifi_ap_record_t ap = {0};
+    int rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;     /* 0 = che do AP (khong co) */
+    snprintf(js, sizeof js, "{\"ae\":%d,\"sat\":%d,\"clk\":%d,\"q\":%d,\"fps\":%.1f,\"cap\":%d,\"enc\":%d,"
+             "\"send\":%d,\"kb\":%d,\"rssi\":%d}", s_ae, s_sat, s_clkrc, s_jq, s_fps, s_cap_ms, s_enc_ms, s_send_ms,
+             s_kb, rssi);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, js);
+}
+
+void camera_register_handlers(httpd_handle_t h)
+{
+    httpd_register_uri_handler(h, &(httpd_uri_t){.uri = "/snap", .method = HTTP_GET, .handler = snap_handler});
+    httpd_register_uri_handler(h, &(httpd_uri_t){.uri = "/cam", .method = HTTP_GET, .handler = cam_handler});
+    httpd_register_uri_handler(h, &(httpd_uri_t){.uri = "/last.jpg", .method = HTTP_GET, .handler = last_handler});
+    httpd_register_uri_handler(h, &(httpd_uri_t){.uri = "/pre.jpg", .method = HTTP_GET, .handler = pre_jpg_handler});
+}
+
 esp_err_t camera_web_start(void)
 {
     esp_err_t err = camera_init();
     if (err != ESP_OK) return err;
+    s_cam_ok = true;
 
-    /* Server rieng cong 81: stream chay vo han, khong chan trang chinh / /run o cong 80 */
+    /* Server rieng cong 81: stream chay vo han, khong chan trang chinh / /run o cong 80.
+     * Ghim core 0 (cung WiFi): JPEG encode khong chiem core 1 dang danh cho suy luan. */
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.core_id = 0;
     cfg.server_port = 81;
     cfg.ctrl_port = 32769;
     cfg.stack_size = 8192;
@@ -192,7 +369,12 @@ esp_err_t camera_web_start(void)
     cfg.lru_purge_enable = true;
     httpd_handle_t h;
     err = httpd_start(&h, &cfg);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "server stream :81 loi %s | SRAM trong con %u B (khoi lon nhat %u B)", esp_err_to_name(err),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        return err;
+    }
     httpd_register_uri_handler(h, &(httpd_uri_t){.uri = "/stream", .method = HTTP_GET, .handler = stream_handler});
     ESP_LOGI(TAG, "Camera stream: http://<ip>:81/stream");
     return ESP_OK;
